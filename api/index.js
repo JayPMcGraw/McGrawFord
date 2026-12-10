@@ -83,106 +83,167 @@ function excelDateToJSDate(excelDate) {
   return jsDate.toISOString().split('T')[0]; // Return YYYY-MM-DD format
 }
 
+// ============================================================================
+// Header-driven column mapping. Each tab's header row is read and every field
+// is found by name, so moving/inserting/deleting columns no longer breaks it.
+// If a header is renamed, add the new name to FIELD_ALIASES — that's the only edit.
+// NOTE: bare "F&I" and bare "Gross" are deliberately NOT aliases — the sheet has
+// a standalone F&I column and several "...Gross..." columns that would mis-match.
+// ============================================================================
+const FIELD_ALIASES = {
+  date:        ['date', 'deal date', 'sold date', 'sale date', 'delivery date', 'contract date'],
+  salesperson: ['sales person', 'salesperson', 'salesman', 'sales rep', 'sales consultant'],
+  model:       ['vehicle type', 'model', 'vehicle model', 'make model', 'year make model', 'ymm'],
+  frontEnd:    ['front end vehicle gross', 'front end gross', 'front end', 'front gross', 'fe gross'],
+  backEnd:     ['back end vehicle gross', 'back end gross', 'back end', 'back gross', 'be gross', 'f&i gross'],
+  total:       ['vehicle deal total', 'total gross', 'total profit', 'deal total'],
+};
+
+// Most specific first; "total" last so it can't grab a Front/Back Gross column.
+const MATCH_ORDER = ['frontEnd', 'backEnd', 'salesperson', 'model', 'date', 'total'];
+const REQUIRED = ['salesperson', 'model', 'frontEnd', 'backEnd', 'total'];
+
+const normHeader = (s) =>
+  String(s ?? '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
+
+function buildColumnMap(headerRow) {
+  const headers = (headerRow || []).map(normHeader);
+  const map = {};
+  const used = new Set();
+
+  // Pass 1: exact header match
+  for (const field of MATCH_ORDER) {
+    const targets = FIELD_ALIASES[field].map(normHeader);
+    const idx = headers.findIndex((h, i) => !used.has(i) && targets.includes(h));
+    if (idx !== -1) { map[field] = idx; used.add(idx); }
+  }
+
+  // Pass 2: whole-word "contains" match, most specific alias first
+  for (const field of MATCH_ORDER) {
+    if (field in map) continue;
+    const targets = FIELD_ALIASES[field].map(normHeader).filter((t) => t.length > 2)
+      .sort((a, b) => b.length - a.length);
+    for (const t of targets) {
+      const idx = headers.findIndex((h, i) => !used.has(i) && (' ' + h + ' ').includes(' ' + t + ' '));
+      if (idx !== -1) { map[field] = idx; used.add(idx); break; }
+    }
+  }
+  return map;
+}
+
+// Header isn't always row 1 (title/tracking rows above it). Use the top row
+// that matches the most fields.
+function findHeaderRow(rows, maxScan = 15) {
+  let best = { index: -1, map: {}, score: 0 };
+  for (let r = 0; r < Math.min(rows.length, maxScan); r++) {
+    const map = buildColumnMap(rows[r]);
+    const score = Object.keys(map).length;
+    if (score > best.score) best = { index: r, map, score };
+  }
+  return best;
+}
+
+// Fallback when the "Date" header cell has been overwritten (e.g. with a number):
+// pick the leftmost column whose values look like dates.
+function looksLikeDate(v) {
+  if (typeof v === 'number') return v > 36000 && v < 73000; // Excel serial, ~1998–2099
+  const s = String(v ?? '').trim();
+  return /^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(s) || /^\d{3,4}\/\d{2}$/.test(s) || /^\d{4}-\d{2}-\d{2}/.test(s);
+}
+function guessDateColumn(rows, headerIdx, usedCols) {
+  const body = rows.slice(headerIdx + 1, headerIdx + 60);
+  const width = Math.max(0, ...body.map((r) => (r ? r.length : 0)));
+  for (let c = 0; c < width; c++) {
+    if (usedCols.has(c)) continue;
+    const vals = body.map((r) => r && r[c]).filter((v) => v !== null && v !== undefined && String(v).trim() !== '');
+    if (vals.length >= 1 && vals.filter(looksLikeDate).length / vals.length >= 0.8) return c;
+  }
+  return -1;
+}
+
+function parseDate(rawDate) {
+  if (typeof rawDate === 'number') return excelDateToJSDate(rawDate);
+  const dateStr = String(rawDate).trim();
+  // Malformed "1015/25" (MMDD/YY)
+  if (/^\d{3,4}\/\d{2}$/.test(dateStr)) {
+    const [mmddRaw, yy] = dateStr.split('/');
+    const mmdd = mmddRaw.padStart(4, '0');
+    return `20${yy}-${mmdd.substring(0, 2)}-${mmdd.substring(2, 4)}`;
+  }
+  // "10/15/25" or "10/15/2025"
+  const m = dateStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if (m) {
+    const yyyy = m[3].length === 2 ? `20${m[3]}` : m[3];
+    return `${yyyy}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
+  }
+  return dateStr;
+}
+
+// "$1,234.50" -> 1234.5, "(500)" -> -500, "" -> 0
+function toNumber(v) {
+  if (typeof v === 'number') return v;
+  const s = String(v ?? '').trim();
+  if (!s) return 0;
+  const neg = /^\(.*\)$/.test(s) || s.startsWith('-');
+  const n = parseFloat(s.replace(/[^0-9.]/g, ''));
+  return isNaN(n) ? 0 : neg ? -n : n;
+}
+
 function parseSheetData(rows, type, sheetName) {
   if (!rows || rows.length === 0) return [];
+
+  const { index: headerIdx, map } = findHeaderRow(rows);
+  const missing = REQUIRED.filter((f) => !(f in map));
+  if (headerIdx === -1 || missing.length) {
+    // Skip this tab instead of failing the whole dashboard.
+    const seen = headerIdx === -1 ? '(none found)' : (rows[headerIdx] || []).join(' | ');
+    console.warn(`[${type}] ${sheetName}: SKIPPED — could not locate ${missing.join(', ')}. ` +
+      `Headers seen: ${seen}. Add the header name to FIELD_ALIASES.`);
+    return [];
+  }
+  if (!('date' in map)) {
+    const c = guessDateColumn(rows, headerIdx, new Set(Object.values(map)));
+    if (c === -1) {
+      console.warn(`[${type}] ${sheetName}: SKIPPED — no Date header and no date-like column found.`);
+      return [];
+    }
+    map.date = c;
+    console.warn(`[${type}] ${sheetName}: "Date" header missing — using date-like column ${String.fromCharCode(65 + c)}.`);
+  }
+
+  const letter = (i) => String.fromCharCode(65 + i);
+  console.log(`[${type}] ${sheetName} header row ${headerIdx + 1}: ` +
+    Object.entries(map).map(([f, i]) => `${f}=${letter(i)}`).join(' '));
+
   const data = [];
   let consecutiveEmptyRows = 0;
   const MAX_EMPTY_ROWS = 10; // Stop after 10 consecutive empty rows
 
-  // Check if this is November tab (new column layout)
-  const isNovember = sheetName && sheetName.toLowerCase().includes('nov');
-
-  // Column mappings differ for New vs Used cars AND for November vs older months
-  let columnMap;
-
-  if (type === 'New') {
-    if (isNovember) {
-      // November: New column layout
-      columnMap = {
-        salesperson: 6,  // Column G
-        model: 8,        // Column I
-        frontEnd: 13,    // Column N
-        backEnd: 14,     // Column O
-        total: 15        // Column P
-      };
-    } else {
-      // August-October: Same layout as Used cars
-      columnMap = {
-        salesperson: 4,  // Column E
-        model: 6,        // Column G
-        frontEnd: 9,     // Column J
-        backEnd: 10,     // Column K
-        total: 11        // Column L
-      };
-    }
-  } else {
-    // Used cars: Same layout for all months
-    columnMap = {
-      salesperson: 4,  // Column E
-      model: 6,        // Column G
-      frontEnd: 9,     // Column J
-      backEnd: 10,     // Column K
-      total: 11        // Column L
-    };
-  }
-
-  // Start from row 2 (skip header rows)
-  for (let i = 2; i < rows.length; i++) {
-    const row = rows[i];
-
-    // Check if row is completely empty or doesn't have required fields
-    const hasDate = row && row[1];
-    const hasSalesperson = row && row[columnMap.salesperson];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const row = rows[i] || [];
+    const rawDate = row[map.date];
+    const rawSp = row[map.salesperson];
+    const hasDate = rawDate !== null && rawDate !== undefined && String(rawDate).trim() !== '';
+    const hasSalesperson = rawSp !== null && rawSp !== undefined && String(rawSp).trim() !== '';
 
     if (!hasDate && !hasSalesperson) {
-      consecutiveEmptyRows++;
-      if (consecutiveEmptyRows >= MAX_EMPTY_ROWS) {
-        console.log(`Stopping at row ${i} after ${MAX_EMPTY_ROWS} consecutive empty rows in ${sheetName}`);
-        break;
-      }
+      if (++consecutiveEmptyRows >= MAX_EMPTY_ROWS) break;
       continue;
     }
-
-    // Reset counter if we find data
-    if (hasDate || hasSalesperson) {
-      consecutiveEmptyRows = 0;
-    }
-
-    // Skip if missing required fields
+    consecutiveEmptyRows = 0;
     if (!hasDate || !hasSalesperson) continue;
 
-    // Parse date - handle both Excel serial dates and text dates
-    let date = '';
-    const rawDate = row[1];
-    if (typeof rawDate === 'number') {
-      date = excelDateToJSDate(rawDate);
-    } else {
-      // Handle text dates including malformed formats like "1015/25" or "10/15/25"
-      const dateStr = String(rawDate);
+    const salesperson = String(rawSp).trim();
+    if (/^(grand )?total/i.test(salesperson)) continue; // summary row
 
-      // Check for malformed date patterns like "1015/25" (MMDD/YY)
-      if (/^\d{3,4}\/\d{2}$/.test(dateStr)) {
-        const parts = dateStr.split('/');
-        const mmdd = parts[0].padStart(4, '0'); // Ensure 4 digits
-        const mm = mmdd.substring(0, 2);
-        const dd = mmdd.substring(2, 4);
-        const yy = parts[1];
-        date = `20${yy}-${mm}-${dd}`;
-      } else {
-        date = dateStr;
-      }
-    }
-
-    const salesperson = String(row[columnMap.salesperson]);
-    const model = row[columnMap.model] ? String(row[columnMap.model]) : '';
-    const frontEnd = parseFloat(row[columnMap.frontEnd]) || 0;
-    const backEnd = parseFloat(row[columnMap.backEnd]) || 0;
-    const total = parseFloat(row[columnMap.total]) || (frontEnd + backEnd);
+    const frontEnd = toNumber(row[map.frontEnd]);
+    const backEnd = toNumber(row[map.backEnd]);
+    const total = toNumber(row[map.total]) || (frontEnd + backEnd);
 
     data.push({
-      date,
+      date: parseDate(rawDate),
       salesperson,
-      model,
+      model: row[map.model] ? String(row[map.model]).trim() : '',
       frontEnd,
       backEnd,
       total,
